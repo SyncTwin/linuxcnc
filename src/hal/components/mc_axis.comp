@@ -384,6 +384,12 @@ static int profile_step(struct __comp_state *__comp_inst, double dt) {
     return fin;
 }
 
+static void start_command(struct __comp_state *__comp_inst) {
+    /* A profile may reach its terminal state in this same servo period. */
+    run_id = command_id;
+    busy_set(1); active_set(1);
+}
+
 static void end_command(struct __comp_state *__comp_inst, int aborted) {
     if (busy && aborted) { command_aborted_set(1); term_shown = 0; }
     if (run_id) {   /* the command is resolved by number even when newer ones own the outputs */
@@ -541,10 +547,10 @@ FUNCTION(_) {
         v = 0.0; a_cur = 0.0; run = RUN_NONE;
         if (stop_edge) {
             state_set(ST_STOPPING); run = RUN_STOP; ramps_max(__comp_inst);
-            busy_set(1); active_set(1);   /* MC_Stop is Busy until standstill */
+            start_command(__comp_inst);   /* MC_Stop is Busy until standstill */
             if (drive_profile) run = RUN_NONE;   /* the drive stands: nothing to stop */
         } else if (home_edge) {
-            state_set(ST_HOMING); busy_set(1); active_set(1);
+            state_set(ST_HOMING); start_command(__comp_inst);
             /* arm BEFORE raising the request: a model drive ties drive-home to
              * stat-homed on one signal, and the read would see our own 1 */
             home_started = !stat_homed; drive_home_set(1);
@@ -555,7 +561,7 @@ FUNCTION(_) {
             off = mode == 1 ? off + position : position - pos_fb;
             done_set(1); term_shown = 0; done_id_set(command_id);
         } else if (ex_edge) {
-            if (accept_move(__comp_inst)) { busy_set(1); active_set(1); }
+            if (accept_move(__comp_inst)) { start_command(__comp_inst); }
         } else if (sync_edge && !drive_profile) {
             state_set(ST_SYNCHRONIZED_MOTION);
         }
@@ -563,7 +569,7 @@ FUNCTION(_) {
 
     case ST_SYNCHRONIZED_MOTION:
         if (stop_edge) {
-            busy_set(1); active_set(1);
+            start_command(__comp_inst);
             state_set(ST_STOPPING); run = RUN_STOP; ramps_max(__comp_inst);
         } else if (ex_edge || halt_edge || home_edge || set_edge) {
             cmd_err = E_COMMAND_NOT_ALLOWED_IN_STATE;
@@ -589,7 +595,7 @@ FUNCTION(_) {
         if (stop_edge) {
             drive_home_set(0);
             end_command(__comp_inst, 1);
-            busy_set(1); active_set(1);
+            start_command(__comp_inst);
             state_set(ST_STOPPING); run = RUN_STOP; ramps_max(__comp_inst);
         } else if (home_started && ((drv_statusword >> 13) & 1)) {
             drive_home_set(0);
@@ -610,18 +616,18 @@ FUNCTION(_) {
             /* the drive runs the profile; the axis follows its handshake */
             if (stop_edge) {
                 end_command(__comp_inst, 1);
-                busy_set(1); active_set(1);
+                start_command(__comp_inst);
                 state_set(ST_STOPPING); run = RUN_STOP;
                 move_acceleration_set(maxa); move_halt_set(1);
                 break;
             } else if (ex_edge) {
                 end_command(__comp_inst, 1);
                 command_aborted_set(0);
-                if (accept_move(__comp_inst)) { busy_set(1); active_set(1); }
+                if (accept_move(__comp_inst)) { start_command(__comp_inst); }
                 else { run = RUN_STOP; move_halt_set(1); state_set(ST_DISCRETE_MOTION); }
             } else if (halt_edge) {
                 end_command(__comp_inst, 1);
-                busy_set(1); active_set(1);
+                start_command(__comp_inst);
                 run = RUN_STOP; move_halt_set(1); state_set(ST_DISCRETE_MOTION);
             } else if (home_edge) {
                 cmd_err = E_COMMAND_NOT_ALLOWED_IN_STATE;
@@ -639,20 +645,20 @@ FUNCTION(_) {
         }
         if (stop_edge) {
             end_command(__comp_inst, 1);
-            busy_set(1); active_set(1);
+            start_command(__comp_inst);
             state_set(ST_STOPPING); run = RUN_STOP; ramps_max(__comp_inst);
         } else if (ex_edge) {
             /* mcAborting: the new move replaces the running one from the
              * current position and velocity */
             end_command(__comp_inst, 1);
             command_aborted_set(0);
-            if (accept_move(__comp_inst)) { busy_set(1); active_set(1); }
+            if (accept_move(__comp_inst)) { start_command(__comp_inst); }
             else { run = RUN_STOP; state_set(ST_DISCRETE_MOTION); }   /* refused: Error, not Busy */
         } else if (halt_edge) {
             /* MC_Halt: decelerate with the move's deceleration (and jerk);
              * the state is DiscreteMotion until standstill */
             end_command(__comp_inst, 1);
-            busy_set(1); active_set(1);
+            start_command(__comp_inst);
             run = RUN_STOP; state_set(ST_DISCRETE_MOTION);
         } else if (home_edge) {
             cmd_err = E_COMMAND_NOT_ALLOWED_IN_STATE;
@@ -743,9 +749,7 @@ FUNCTION(_) {
     else if (busy || done) command_aborted_set(0);
     if (busy) done_set(0);
     error_id_set(cmd_err ? cmd_err : err_latched);
-    /* a command that just started running is tracked by its number; a refusal
-     * of this period's command resolves it as failed */
-    if (busy && !run_id) run_id = command_id;
+    /* A refusal of this period's command resolves it as failed. */
     if (cmd_err && (ex_edge || halt_edge || stop_edge || home_edge || reset_edge || set_edge)) failed_id_set(command_id);
     axis_error_id_set(err_latched);
     {   /* ISA-TR88.00.02: Admin.Alarm — the fault (ErrorStop); Admin.Warning — a drive warning, the axis goes on */
