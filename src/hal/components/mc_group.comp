@@ -188,6 +188,17 @@ pin out uint active_id "number of the command the group executes now (a buffered
 pin out uint done_id;
 pin out uint aborted_id;
 pin out uint failed_id;
+pin out uint fault_id "First Direct MCS E_CONFIGURATION command since load; 0 until capture";
+pin out sint fault_reason "1 flags range, 2 tolerance, 3 target not finite, 4 joint not finite, 5 FK failed, 6 XYZ distance, 7 orientation, 8 FK flags";
+pin out sint fault_flags "Requested configuration flags at refusal";
+pin out sint fault_fk_flags "Calculated flags, -1 if FK unavailable";
+pin out real fault_tolerance "Requested XYZ tolerance (mm)";
+pin out real fault_target_#[6] "Requested XYZABC";
+pin out real fault_fk_#[6] "Calculated XYZABC, valid for reasons 6..8";
+pin out real fault_joint_#[6 : 4 + 2 * ( personality == 6 )] "Requested configuration joint (deg)";
+pin out real fault_seed_#[6 : 4 + 2 * ( personality == 6 )] "Resolver seed (deg), including for buffered moves";
+pin out real fault_set_#[6 : 4 + 2 * ( personality == 6 )] "Member commanded position at refusal (deg)";
+pin out real fault_fb_#[6 : 4 + 2 * ( personality == 6 )] "Member feedback at refusal (deg)";
 pin out sint limit_joint "the member (1..N) a refusal 5 (soft limits) of the newest command names; 0 none";
 pin out real actual_x;
 pin out real actual_y;
@@ -421,6 +432,37 @@ static int orient_same(double a1, double b1, double c1, double a2, double b2, do
     return dot >= cos(0.5 * ORIENT_TOL_DEG * PM_PI / 180);
 }
 
+enum configuration_fault {
+    BAD_FLAGS = 1, BAD_TOLERANCE, BAD_TARGET, BAD_JOINT,
+    FK_FAILED, XYZ_MISMATCH, ORIENTATION_MISMATCH, FLAGS_MISMATCH
+};
+
+/* First refusal survives input changes, reset and retries until the instance unloads.
+ * Publish the id last so a reader can check it before and after reading the pins. */
+static int refuse_configuration(struct __comp_state *__comp_inst, enum configuration_fault reason,
+                                const double *seed, const EmcPose *fk, int flags) {
+    int i;
+    if (fault_id) return E_CONFIGURATION;
+    fault_reason_set(reason);
+    fault_flags_set(configuration_flags);
+    fault_fk_flags_set(flags);
+    fault_tolerance_set(configuration_tolerance);
+    fault_target_set(0, position_x); fault_target_set(1, position_y); fault_target_set(2, position_z);
+    fault_target_set(3, position_a); fault_target_set(4, position_b); fault_target_set(5, position_c);
+    if (fk) {
+        fault_fk_set(0, fk->tran.x); fault_fk_set(1, fk->tran.y); fault_fk_set(2, fk->tran.z);
+        fault_fk_set(3, fk->a); fault_fk_set(4, fk->b); fault_fk_set(5, fk->c);
+    }
+    for (i = 0; i < NJ; i++) {
+        fault_joint_set(i, configuration_joint(i));
+        fault_seed_set(i, seed[i]);
+        fault_set_set(i, joint_set(i));
+        fault_fb_set(i, joint_fb(i));
+    }
+    fault_id_set(seq);
+    return E_CONFIGURATION;
+}
+
 /* Target joints from the plan for Direct; Linear keeps the start configuration.
  * FK validates the resolved Direct target without another inverse solve. */
 static int resolve(struct __comp_state *__comp_inst, const double *seed, double *out) {
@@ -455,23 +497,30 @@ static int resolve(struct __comp_state *__comp_inst, const double *seed, double 
         EmcPose got;
         KINEMATICS_INVERSE_FLAGS actual_flags = 0;
         double dx, dy, dz;
-        if (configuration_flags < 0 || configuration_flags > (GENSER ? 0 : 3) ||
-            !isfinite(configuration_tolerance) || configuration_tolerance <= 0.0 ||
-            !isfinite(position_x) || !isfinite(position_y) || !isfinite(position_z) ||
-            !isfinite(position_a) || !isfinite(position_b) || !isfinite(position_c)) return E_CONFIGURATION;
+        if (configuration_flags < 0 || configuration_flags > (GENSER ? 0 : 3))
+            return refuse_configuration(__comp_inst, BAD_FLAGS, seed, 0, -1);
+        if (!isfinite(configuration_tolerance) || configuration_tolerance <= 0.0)
+            return refuse_configuration(__comp_inst, BAD_TOLERANCE, seed, 0, -1);
+        if (!isfinite(position_x) || !isfinite(position_y) || !isfinite(position_z) ||
+            !isfinite(position_a) || !isfinite(position_b) || !isfinite(position_c))
+            return refuse_configuration(__comp_inst, BAD_TARGET, seed, 0, -1);
         for (i = 0; i < NJ; i++) {
             jt[i] = configuration_joint(i);
-            if (!isfinite(jt[i])) return E_CONFIGURATION;
+            if (!isfinite(jt[i])) return refuse_configuration(__comp_inst, BAD_JOINT, seed, 0, -1);
             if (jt[i] < joint_min(i) || jt[i] > joint_max(i)) {
                 limit_joint_set(i + 1); return E_SOFT_LIMIT;
             }
         }
         if (!GENSER && (position_a != 0.0 || position_b != 0.0)) return E_ORIENTATION;
-        if (kfwd(__comp_inst, jt, &got, &actual_flags)) return E_CONFIGURATION;
+        if (kfwd(__comp_inst, jt, &got, &actual_flags))
+            return refuse_configuration(__comp_inst, FK_FAILED, seed, 0, -1);
         dx = got.tran.x - position_x; dy = got.tran.y - position_y; dz = got.tran.z - position_z;
-        if (sqrt(dx*dx + dy*dy + dz*dz) > configuration_tolerance ||
-            !orient_same(got.a, got.b, got.c, position_a, position_b, position_c) ||
-            (!GENSER && actual_flags != configuration_flags)) return E_CONFIGURATION;
+        if (sqrt(dx*dx + dy*dy + dz*dz) > configuration_tolerance)
+            return refuse_configuration(__comp_inst, XYZ_MISMATCH, seed, &got, actual_flags);
+        if (!orient_same(got.a, got.b, got.c, position_a, position_b, position_c))
+            return refuse_configuration(__comp_inst, ORIENTATION_MISMATCH, seed, &got, actual_flags);
+        if (!GENSER && actual_flags != configuration_flags)
+            return refuse_configuration(__comp_inst, FLAGS_MISMATCH, seed, &got, actual_flags);
         if (GENSER && !wrist_allowed(__comp_inst, jt[4] + theta(4))) return E_UNREACHABLE;
         for (i = 0; i < NJ; i++) out[i] = jt[i];
         return 0;
