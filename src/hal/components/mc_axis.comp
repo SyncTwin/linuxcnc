@@ -357,14 +357,15 @@ static int profile_step(struct __comp_state *__comp_inst, double dt) {
             pos_cmd_set(tgt); v = 0.0; a_cur = 0.0;
             return 1;
         }
-        /* Reserve this trapezoidal step and the remaining servo steps to rest.
-         * Let u be next speed toward the target and k=floor(u/dd). Braking
-         * uses k full decrements dd and a final step from u-k*dd to zero.
-         * Including this step, distance/dt = old_speed/2 + (k+1)*(u-k*dd/2).
-         * Invert that piecewise-linear distance to find the reachable speed. */
+        /* A trapezoidal step covers (old_speed + u)*dt/2. The discrete
+         * braking distance from next speed u is bounded by the area of
+         * the continuous ramp plus half a period at u: the falling ramp's
+         * right sum is at most its integral, and the trapezoidal sum
+         * adds half its initial sample u to that right sum.
+         * Invert their sum for u without subtracting nearly equal roots.
+         * This leaves room for the fractional final braking period. */
         double budget = fmax(0.0, fabs(d) / dt - 0.5 * (d < 0.0 ? -v : v));
-        double k = floor((sqrt(1.0 + 8.0 * budget / dd) - 1.0) / 2.0);
-        vreq = budget / (k + 1.0) + 0.5 * k * dd;
+        vreq = budget / (0.5 + 0.5 * sqrt(1.0 + 2.0 * budget / dd));
         /* a velocity move that turned into the stop at its soft limit keeps its
          * signed cmd_vel: cap by the magnitude, the sign comes from d below */
         if (vreq > fabs(cmd_vel)) vreq = fabs(cmd_vel);
