@@ -357,7 +357,15 @@ static int profile_step(struct __comp_state *__comp_inst, double dt) {
             pos_cmd_set(tgt); v = 0.0; a_cur = 0.0;
             return 1;
         }
-        vreq = -dd + sqrt(2.0 * cmd_dec * fabs(d) + dd * dd);
+        /* A trapezoidal step covers (old_speed + u)*dt/2. The discrete
+         * braking distance from next speed u is bounded by the area of
+         * the continuous ramp plus half a period at u: the falling ramp's
+         * right sum is at most its integral, and the trapezoidal sum
+         * adds half its initial sample u to that right sum.
+         * Invert their sum for u without subtracting nearly equal roots.
+         * This leaves room for the fractional final braking period. */
+        double budget = fmax(0.0, fabs(d) / dt - 0.5 * (d < 0.0 ? -v : v));
+        vreq = budget / (0.5 + 0.5 * sqrt(1.0 + 2.0 * budget / dd));
         /* a velocity move that turned into the stop at its soft limit keeps its
          * signed cmd_vel: cap by the magnitude, the sign comes from d below */
         if (vreq > fabs(cmd_vel)) vreq = fabs(cmd_vel);

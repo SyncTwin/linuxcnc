@@ -70,6 +70,7 @@ while g("done-id") != cid:
     time.sleep(0.001)
 check(g("done") and not g("busy") and not g("error"), "MoveAbsolute 100: Done")
 check(abs(g("actual-position") - 100) < 1e-9, "MoveAbsolute 100: at 100")
+check(not hal.get_p("or2.0.out"), "MoveAbsolute: no setpoint past the target on any servo cycle")
 check(vmax <= 50 + 1e-9, "MoveAbsolute 100: velocity within maxv")
 check(g("state") == STANDSTILL, "MoveAbsolute 100: Standstill")
 release("execute")
