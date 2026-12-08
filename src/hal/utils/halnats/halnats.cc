@@ -200,7 +200,7 @@ bool enabled = false;
 bool born = false;                               // under mx: births of this connection sent
 int64_t bdseq = 0;
 uint64_t seq = 0;
-double last_pub = 0;                             // under mx: CLOCK_MONOTONIC of the last seq message
+double last_hal_pub = 0;                         // under mx: last birth or data on the hal device
 ErrWatch errw;                                   // async errors of the connection (halnats_err.hh)
 uint64_t errs_sent = 0;                          // under mx: publisher/errors last put to the broker
 std::string s_ndata;
@@ -265,7 +265,7 @@ void send(const std::string &subj, Batch &b, bool with_seq)
     Payload pl = SPARKPLUG_B__PAYLOAD__INIT;
     pl.has_timestamp = 1; pl.timestamp = now_ms();
     pl.n_metrics = mp.size(); pl.metrics = mp.data();
-    if (with_seq) { pl.has_seq = 1; pl.seq = seq; seq = (seq + 1) & 0xff; last_pub = now_mono(); }
+    if (with_seq) { pl.has_seq = 1; pl.seq = seq; seq = (seq + 1) & 0xff; }
     size_t n = sparkplug_b__payload__get_packed_size(&pl);
     std::vector<uint8_t> buf(n);
     sparkplug_b__payload__pack(&pl, buf.data());
@@ -358,6 +358,7 @@ void hal_birth()
         hpins[k].last = quant(hpins[k], hpins[k].v); hpins[k].sent = true;
     }
     send(s_dbirth[d_hal], b, true);
+    last_hal_pub = now_mono();
     hal_born = true;
 }
 void hal_datas()
@@ -370,8 +371,10 @@ void hal_datas()
         p.last = quant(p, p.v); p.sent = true;
     }
     // empty DDATA = keepalive: a node standing still is not silent past spb_keepalive_s
-    if (!b.ms.empty() || (keepalive_s > 0 && now_mono() - last_pub >= keepalive_s))
+    if (!b.ms.empty() || (keepalive_s > 0 && now_mono() - last_hal_pub >= keepalive_s)) {
         send(s_ddata[d_hal], b, true);
+        last_hal_pub = now_mono();
+    }
 }
 
 // ---- devices sampler and scope (declared in births, data from sampler_main / image_main) ----
