@@ -25,8 +25,11 @@ RPY).  The DH table is pins of the instance, named as the genserkins module's
 theta-N is the joint zero of the table vs the member (the kinematics sees member +
 theta-N); the palletkins geometry pins are not made.  ACS: the six elements are the six
 members.  MCS: one Newton solve seeded by the start (genserkins picks no branch, the move
-stays in the start's); a Linear move keeps the orientation of its start (A B C other than
-it: 11) and interpolates X Y Z only; a pose with |J5| under *wrist-min* (deg, modulo 180)
+stays in the start's; each member the full turn nearest the seed, else inside its limits; a refusal 5
+names its member in *limit-joint*); a Direct move it refuses or lands off the limits is solved once more from the start with J1
+turned by the azimuth of the target from the start's TCP about the table's Z (the axis of
+J1); a Linear move keeps the orientation of its start (A B C other than it: 11), its branch
+and interpolates X Y Z only, its target the end of the line walked piece by piece from the start (no jump); a pose with |J5| under *wrist-min* (deg, modulo 180)
 is unreachable (10) - the wrist singularity; a Linear move checks its whole path at its
 start (PATH_SAMPLES solves).  Load: loadrt mc_group count=2 personality=4,6.
 
@@ -48,8 +51,8 @@ done-id / aborted-id / failed-id): *execute* = a move to position-x..c
 (MC_POSITION X Y Z A B C) in *coord* (0 ACS: the elements 0..3 are the member
 positions, 4..5 must be 0; 1 MCS: through the inverse kinematics, A and B must
 be 0 - the flange is kept level; of the four configurations of palletkins
-(inverse flags: shoulder front/back, elbow up/down) a Direct move takes the one
-nearest to the move's start among those within the members' soft limits, a
+(inverse flags: shoulder front/back, elbow up/down) a Direct move uses the explicit target configuration
+(configuration-flags and configuration-joint-N, checked by FK); a
 Linear move stays in the configuration it starts in; none reachable is 10,
 reachable only outside the limits is 5; 2 PCS: refused, no part frame yet) with *mode*
 0 MC_MoveDirectAbsolute or 1 MC_MoveLinearAbsolute (MCS only) and
@@ -105,12 +108,18 @@ in this state, 5 member target outside its soft limits, 7 invalid geometry or
 member limits, 8 unknown or not implemented mode, 10 target unreachable (no
 inverse solution), 11 A/B not 0 (MCS) or elements 4..5 not 0 (ACS),
 12 coordinate system not supported (PCS), 13 a member failed (its error-id
-says why; the others are halted).
+says why; the others are halted), 14 missing or inconsistent Direct target configuration.
 
 ONE MULTIPLEXED FB, as mc_axis: the outputs belong to the newest command;
 Done, CommandAborted and a refusal Error stay while its input is held and are
 reset one period after it falls.  *actual-x* .. *actual-c* are the forward
 kinematics of joint-fb every period (MC_GroupReadActualPosition).
+*set-x* .. *set-c* are the same forward kinematics of joint-set (mcSetValue),
+the group's current setpoint, not the final target of an unfinished move.
+Personality 6 also exposes actual-a/b and set-a/b.
+Source semantics: PLCopen Part 4 V2.0 Release for Comments (2025-11-18),
+section 9.14 MC_GroupReadPosition, mcSetValue vs mcActualValue; these HAL
+outputs reuse kfwd, not an additional position solver or motion command.
 """;
 
 pin in real shoulder_x if personality != 6 "palletkins.shoulder-x";
@@ -128,6 +137,9 @@ pin in bool execute "rising edge: the move described by mode/coord/buffer-mode/p
 pin in bool halt "rising edge: MC_GroupHalt";
 pin in bool reset "rising edge: MC_GroupReset";
 pin in sint mode "0 MoveDirectAbsolute, 1 MoveLinearAbsolute";
+pin in sint configuration_flags = -1 "Direct MCS: resolved target configuration; -1 means missing";
+pin in real configuration_joint_#[6] "Direct MCS: exact member targets including full turns, deg";
+pin in real configuration_tolerance "Direct MCS: FK position enclosure from the shared planner, mm";
 pin in sint coord "MC_COORD_SYSTEM: 0 ACS, 1 MCS, 2 PCS";
 pin in sint buffer_mode "MC_BUFFER_MODE: 0 mcAborting, 1 mcBuffered, 2..5 blending (run buffered)";
 pin in real velocity "Linear move: path velocity, mm/s";
@@ -176,12 +188,19 @@ pin out uint active_id "number of the command the group executes now (a buffered
 pin out uint done_id;
 pin out uint aborted_id;
 pin out uint failed_id;
+pin out sint limit_joint "the member (1..N) a refusal 5 (soft limits) of the newest command names; 0 none";
 pin out real actual_x;
 pin out real actual_y;
 pin out real actual_z;
 pin out real actual_c;
 pin out real actual_a if personality == 6 "6R: MC_GroupReadActualPosition A (deg)";
 pin out real actual_b if personality == 6 "6R: MC_GroupReadActualPosition B (deg)";
+pin out real set_x "FK of joint-set: current setpoint X (mm)";
+pin out real set_y "FK of joint-set: current setpoint Y (mm)";
+pin out real set_z "FK of joint-set: current setpoint Z (mm)";
+pin out real set_c "FK of joint-set: current setpoint C (deg)";
+pin out real set_a if personality == 6 "6R: FK of joint-set A (deg)";
+pin out real set_b if personality == 6 "6R: FK of joint-set B (deg)";
 
 variable int seq;          // last command number given out
 variable int owner;        // input of the newest command: 1 execute 2 halt 3 reset, 0 none
@@ -225,6 +244,8 @@ variable double pq[6];     // 6R planning: the seed walked along the path
 variable double pq0[6];    // 6R planning: the path start (member setpoints)
 variable int p_n;          // 6R planning: path pieces solved
 variable double p_best;    // 6R planning: the mechanism's path acceleration so far
+variable double p_dq[6];   // 6R planning: dq/ds of the last piece (signed), for the path's curvature
+variable double p_vc;      // 6R planning: the path speed the curvature allows (|d2q/ds2| v^2 within the share)
 variable double l_dq[6];   // 6R: |dq_i/ds| of the last step (deg/mm), the step bound of the next
 variable double l_a_req;   // 6R planning: acceleration / deceleration as commanded (0 = the mechanism's)
 variable double l_d_req;
@@ -291,6 +312,7 @@ function _;
 #define E_ORIENTATION 11
 #define E_COORD_SYSTEM 12
 #define E_MEMBER_FAILED 13
+#define E_CONFIGURATION 14
 
 #define GS_DISABLED 0
 #define GS_STANDBY 1
@@ -348,19 +370,34 @@ static int kfwd(struct __comp_state *__comp_inst, const double *q, EmcPose *p, K
     }
 }
 
+/* Joint 5 in the DH table must stay outside the configured wrist singularity band. */
+static int wrist_allowed(struct __comp_state *__comp_inst, double q5) {
+    double w = fabs(fmod(q5, 180.0)); if (w > 90.0) w = 180.0 - w;
+    return w >= wrist_min;
+}
+
 /* Members for pose p into q, seeded by q (6R: Newton from the seed, the branch of the seed; palletkins: the
  * configuration fl); 0 or -1 (no solution, or the 6R wrist within wrist-min of its singularity). */
 static int kinv(struct __comp_state *__comp_inst, const EmcPose *p, double *q, KINEMATICS_INVERSE_FLAGS fl) {
-    double jt[EMCMOT_MAX_JOINTS] = {0}, w;
+    double jt[EMCMOT_MAX_JOINTS] = {0};
     KINEMATICS_FORWARD_FLAGS ff = 0;
     int i;
     if (GENSER) {
         haldata = ghd;
         for (i = 0; i < 6; i++) jt[i] = q[i] + theta(i);
         if (genserKinematicsInverse(p, jt, &fl, &ff) != 0) return -1;
-        w = fabs(fmod(jt[4], 180.0)); if (w > 90.0) w = 180.0 - w;
-        if (w < wrist_min) return -1;
-        for (i = 0; i < 6; i++) q[i] = jt[i] - theta(i);
+        if (!wrist_allowed(__comp_inst, jt[4])) return -1;
+        for (i = 0; i < 6; i++) {
+            /* Newton's angles are not wrapped: a far target lands a full turn (or more) off, the same pose
+             * (seed A2 -49.5 A5 112.5, Linear 833 mm: A2 -391.8 A5 410.8 for -31.8 50.8, refused 5).  A revolute
+             * member: the turn nearest the seed, else the one inside the member's limits. */
+            double v = jt[i] - theta(i), d = fmod(v - q[i], 360.0);
+            if (d > 180.0) d -= 360.0; else if (d < -180.0) d += 360.0;
+            v = q[i] + d;
+            if (v > joint_max(i) && v - 360.0 >= joint_min(i)) v -= 360.0;
+            else if (v < joint_min(i) && v + 360.0 <= joint_max(i)) v += 360.0;
+            q[i] = v;
+        }
     } else {
         struct geom gi;
         for (i = 0; i < 4; i++) jt[i] = q[i];
@@ -384,14 +421,14 @@ static int orient_same(double a1, double b1, double c1, double a2, double b2, do
     return dot >= cos(0.5 * ORIENT_TOL_DEG * PM_PI / 180);
 }
 
-/* The move's member targets into out[4] from the start seed[4]; 0 or a refusal code.  MCS: every palletkins
- * configuration (inverse flags) is solved, the nearest to seed within the members' soft limits wins (Direct); a
- * Linear move keeps the configuration of seed (its path cannot change it). */
+/* Target joints from the plan for Direct; Linear keeps the start configuration.
+ * FK validates the resolved Direct target without another inverse solve. */
 static int resolve(struct __comp_state *__comp_inst, const double *seed, double *out) {
     double jt[6], d, best_d = 1e300;
     EmcPose p = {{0, 0, 0}, 0, 0, 0, 0, 0, 0};
     KINEMATICS_INVERSE_FLAGS fl, fl_start = 0;
     int i, ok, e;
+    limit_joint_set(0);
     if (buffer_mode < 0 || buffer_mode > 5) return E_UNKNOWN_MODE;
     if (mode != 0 && mode != 1) return E_UNKNOWN_MODE;
     if (mode == 0 && !(direct_vel_factor > 0.0 && direct_vel_factor <= 1.0 && acceleration >= 0.0)) return E_INVALID_PARAMETERS;
@@ -409,24 +446,42 @@ static int resolve(struct __comp_state *__comp_inst, const double *seed, double 
             out[3] = position_a;
         }
         out[0] = position_x; out[1] = position_y; out[2] = position_z;
-        for (i = 0; i < NJ; i++) if (out[i] < joint_min(i) || out[i] > joint_max(i)) return E_SOFT_LIMIT;
+        for (i = 0; i < NJ; i++) if (out[i] < joint_min(i) || out[i] > joint_max(i)) { limit_joint_set(i + 1); return E_SOFT_LIMIT; }
         return 0;
     }
     if (coord == 2) return E_COORD_SYSTEM;
     if (coord != 1) return E_UNKNOWN_MODE;
+    if (mode == 0) {
+        EmcPose got;
+        KINEMATICS_INVERSE_FLAGS actual_flags = 0;
+        double dx, dy, dz;
+        if (configuration_flags < 0 || configuration_flags > (GENSER ? 0 : 3) ||
+            !isfinite(configuration_tolerance) || configuration_tolerance <= 0.0 ||
+            !isfinite(position_x) || !isfinite(position_y) || !isfinite(position_z) ||
+            !isfinite(position_a) || !isfinite(position_b) || !isfinite(position_c)) return E_CONFIGURATION;
+        for (i = 0; i < NJ; i++) {
+            jt[i] = configuration_joint(i);
+            if (!isfinite(jt[i])) return E_CONFIGURATION;
+            if (jt[i] < joint_min(i) || jt[i] > joint_max(i)) {
+                limit_joint_set(i + 1); return E_SOFT_LIMIT;
+            }
+        }
+        if (!GENSER && (position_a != 0.0 || position_b != 0.0)) return E_ORIENTATION;
+        if (kfwd(__comp_inst, jt, &got, &actual_flags)) return E_CONFIGURATION;
+        dx = got.tran.x - position_x; dy = got.tran.y - position_y; dz = got.tran.z - position_z;
+        if (sqrt(dx*dx + dy*dy + dz*dz) > configuration_tolerance ||
+            !orient_same(got.a, got.b, got.c, position_a, position_b, position_c) ||
+            (!GENSER && actual_flags != configuration_flags)) return E_CONFIGURATION;
+        if (GENSER && !wrist_allowed(__comp_inst, jt[4] + theta(4))) return E_UNREACHABLE;
+        for (i = 0; i < NJ; i++) out[i] = jt[i];
+        return 0;
+    }
     if (GENSER) {
-        /* 6R: one Newton solve from the start (its branch: genserkins chooses none); a Linear move keeps the
-         * orientation of its start, A B C must be it */
-        if (mode == 1) {
-            EmcPose ps;
-            if (kfwd(__comp_inst, seed, &ps, 0)) return E_UNREACHABLE;
-            if (!orient_same(position_a, position_b, position_c, ps.a, ps.b, ps.c)) return E_ORIENTATION;
-            p.a = ps.a; p.b = ps.b; p.c = ps.c;
-        } else { p.a = position_a; p.b = position_b; p.c = position_c; }
-        p.tran.x = position_x; p.tran.y = position_y; p.tran.z = position_z;
-        for (i = 0; i < 6; i++) jt[i] = seed[i];
-        if (kinv(__comp_inst, &p, jt, 0)) return E_UNREACHABLE;
-        for (i = 0; i < 6; i++) { if (jt[i] < joint_min(i) || jt[i] > joint_max(i)) return E_SOFT_LIMIT; out[i] = jt[i]; }
+        EmcPose ps;
+        if (kfwd(__comp_inst, seed, &ps, 0)) return E_UNREACHABLE;
+        if (!orient_same(position_a, position_b, position_c, ps.a, ps.b, ps.c)) return E_ORIENTATION;
+        /* start_linear walks the Cartesian path using the previous IK solution as its seed. */
+        for (i = 0; i < 6; i++) out[i] = seed[i];
         return 0;
     }
     if (!(upper > 0.0 && fore > 0.0)) return E_INVALID_PARAMETERS;
@@ -566,7 +621,8 @@ static void start_linear(struct __comp_state *__comp_inst, const double *p1, con
     run = RUN_LIN; run_id = id;
     if (GENSER) {   /* 6R: the path is proved (reachable, off the wrist singularity) over periods first: lin 5 */
         for (i = 0; i < 6; i++) { pq[i] = pq0[i] = qc[i]; l_dq[i] = 0.0; }
-        p_n = 0; p_best = 1e300; l_a_req = a; l_d_req = d;
+        p_n = 0; p_best = 1e300; p_vc = 1e300; l_a_req = a; l_d_req = d;
+        for (i = 0; i < 6; i++) p_dq[i] = 0.0;
         lin = 5; lin_wait = 0; lin_halt = 0;
         if (id == (int)command_id) active_set(1);
         return;
@@ -635,6 +691,9 @@ static double step_ratio(struct __comp_state *__comp_inst, const double *qn, dou
 /* 6R: the share of a member's admissible step the predicted path step aims at (the joint path bends between
  * periods; a step over it is solved once more, secant).  ПРЕДПОЛОЖЕНИЕ, не замер: 0.98. */
 #define LIN_STEP_AIM 0.98
+/* 6R: the share of a member's maxa the path's acceleration takes (q' a), the rest for its bends (q'' v^2).
+ * ПРЕДПОЛОЖЕНИЕ, не замер: 0.5 — half and half; KR16 upA 833 mm: |q''| 18 rad/m^2 at 0.87 m/s is 14 rad/s^2 alone. */
+#define LIN_ACC_SHARE 0.5
 
 static void linear_step(struct __comp_state *__comp_inst, double dt) {
     double rem, vreq, vn, ds, ds0, qn[6], r;
@@ -645,17 +704,34 @@ static void linear_step(struct __comp_state *__comp_inst, double dt) {
         for (k = 0; k < PLAN_PER_PERIOD && p_n < PATH_SAMPLES && l_len > 0.0; k++, p_n++) {
             for (i = 0; i < 6; i++) qc[i] = pq[i];
             if (path_ik(__comp_inst, (p_n + 1) * h, qb)) { for (i = 0; i < 6; i++) qc[i] = pq0[i]; to_errorstop(__comp_inst, E_UNREACHABLE); return; }
+            for (i = 0; i < 6; i++) if (qb[i] < joint_min(i) || qb[i] > joint_max(i)) {
+                int m = i + 1; for (i = 0; i < 6; i++) qc[i] = pq0[i];
+                limit_joint_set(m); to_errorstop(__comp_inst, E_SOFT_LIMIT); return;
+            }
             for (i = 0; i < 6; i++) {
-                dqds = fabs(qb[i] - pq[i]) / (h * l_len);
+                /* a member's acceleration on the path: d2q/dt2 = q' a + q'' v^2; each term within its share of
+                 * maxa, so neither the path's acceleration nor its speed on a bend outruns a member */
+                double sq = (qb[i] - pq[i]) / (h * l_len), c;
+                dqds = fabs(sq);
                 if (dqds > l_dq[i]) l_dq[i] = dqds;
-                if (dqds > 0.0 && joint_maxa(i) / dqds < p_best) p_best = joint_maxa(i) / dqds;
+                if (dqds > 0.0 && LIN_ACC_SHARE * joint_maxa(i) / dqds < p_best) p_best = LIN_ACC_SHARE * joint_maxa(i) / dqds;
+                if (p_n > 0 && (c = fabs(sq - p_dq[i]) / (h * l_len)) > 0.0 && sqrt((1.0 - LIN_ACC_SHARE) * joint_maxa(i) / c) < p_vc)
+                    p_vc = sqrt((1.0 - LIN_ACC_SHARE) * joint_maxa(i) / c);
+                p_dq[i] = sq;
                 pq[i] = qb[i];
             }
         }
         for (i = 0; i < 6; i++) qc[i] = pq0[i];
         if (p_n < PATH_SAMPLES && l_len > 0.0) return;
-        l_acc = l_a_req > 0.0 ? l_a_req : p_best < 1e300 ? p_best : 1e300;
-        l_dec = l_d_req > 0.0 ? l_d_req : l_acc;
+        for (i = 0; i < 6; i++) tj[i] = pq[i];   /* the walked end of the line: the move's target, a buffered move's start */
+        /* Acceleration / Deceleration of the command bound the path, the mechanism bounds it too (as a Direct
+         * move's): a TCP bound over the members' maxa was handed to them as is (KR16 ed2adbb7 upA under AHold:
+         * A2 -0.05 -> -2.67 rad/s in 40 ms, its peak torque, 0x8611) */
+        l_acc = p_best < 1e300 ? p_best : 1e300;
+        if (l_a_req > 0.0 && l_a_req < l_acc) l_acc = l_a_req;
+        l_dec = p_best < 1e300 ? p_best : 1e300;
+        if (l_d_req > 0.0 && l_d_req < l_dec) l_dec = l_d_req; else if (l_d_req <= 0.0 && l_a_req > 0.0 && l_a_req < l_dec) l_dec = l_a_req;
+        if (p_vc < l_vmax) l_vmax = p_vc;
         lin = 1; lin_wait = 0;
         member_sync_set(1);
         return;
@@ -876,4 +952,11 @@ FUNCTION(_) {
     actual_z_set(p.tran.z);
     actual_c_set(p.c);
     if (GENSER) { actual_a_set(p.a); actual_b_set(p.b); }
+    for (i = 0; i < NJ; i++) jf[i] = joint_set(i);
+    kfwd(__comp_inst, jf, &p, 0);
+    set_x_set(p.tran.x);
+    set_y_set(p.tran.y);
+    set_z_set(p.tran.z);
+    set_c_set(p.c);
+    if (GENSER) { set_a_set(p.a); set_b_set(p.b); }
 }
